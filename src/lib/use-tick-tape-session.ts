@@ -6,7 +6,9 @@ import { getStreamStatus, onAnyTick, subscribeStatusStore } from './stream';
 import { historyTickTapeInputs, liveTickTapeInput, type TickTapeEventInput } from './tick-tape-large-trade';
 import { allSessionEligible, mergeTapeInputs, mergeTapeInputsAsync, onLargeTradeSettings, readLargeTradeSettings, replaySessionTape, SessionTapeClassifier, tapeKey, TAPE_INPUT_LIMIT } from './tick-tape-session';
 import { fetchSessionHistory, readTapeCache, TAPE_SOURCE_LIMITATION, writeTapeCache } from './tick-tape-repository';
-import { extendTapeContinuity, inspectTapeContinuity, type TapeCoverageState, type TapeSourceEvidence } from './tick-tape-source-verification';
+import { verifiedClosedTape, extendTapeContinuity, inspectTapeContinuity, type TapeCoverageState, type TapeSourceEvidence } from './tick-tape-source-verification';
+import { readKeyPriceCalendar } from './key-price-previous-close';
+import { tickTapeSessionDate } from './tick-tape-date';
 import { EMPTY_MONEY_FLOW_SNAPSHOT } from './tick-tape-money-flow';
 
 export function taipeiDate() { return new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Taipei' }).format(new Date()); }
@@ -20,11 +22,13 @@ export function useTickTapeSession(contractInput: ContractBase, historyLoader?: 
     }), [contractInput.code, contractInput.security_type, contractInput.exchange, contractInput.region, contractInput.target_code]);
     const model = useRef(new SessionTapeClassifier(readLargeTradeSettings()));
     const [, update] = useState(0);
+    const [sourceDetail, setSourceDetail] = useState('');
     const [status, setStatus] = useState('載入歷史成交…');
     const [coverageState, setCoverageState] = useState<TapeCoverageState>('loading');
     const [recomputing, setRecomputing] = useState(false);
     useEffect(() => {
         let active = true;
+        setSourceDetail('');
         let inputs: TickTapeEventInput[] = [];
         let continuity = inspectTapeContinuity(inputs);
         let date = taipeiDate();
@@ -50,7 +54,15 @@ export function useTickTapeSession(contractInput: ContractBase, historyLoader?: 
         };
         const publishCoverage = () => {
             if (!active) return;
-            if (!historyLoader && (getStreamStatus() !== 'live' || reconnectPending)) {
+            if (sourceEvidence) {
+                const e = sourceEvidence;
+                const correction = e.postSessionReconciliation;
+                const fmt = (v?: number | null) => v?.toLocaleString('en-US') ?? '—';
+                setSourceDetail(correction
+                    ? `一般交易 ${fmt(e.regularVolume)} 張。14:30 盤後定價 ${correction.price} 元、${fmt(correction.matchedVolume)} 張，來源重複回傳兩筆，按一筆核對。全日 ${fmt(e.snapshotTotalVolume)} 張、${fmt(correction.totalAmount)} 元。`
+                    : e.gaps.length ? `AllDay ${fmt(e.allDayVolume)} 張，RangeTime ${fmt(e.rangeVolume)} 張，其他時段 ${fmt(e.postSessionVolume)} 張。Snapshot ${fmt(e.snapshotTotalVolume)} 張。` : '');
+            } else setSourceDetail('');
+            if (!historyLoader && date >= taipeiDate() && (getStreamStatus() !== 'live' || reconnectPending)) {
                 setCoverageState('partial');
                 setStatus(reconnectPending && getStreamStatus() === 'live'
                     ? '部分資料：行情已重連，等待下一筆成交核對'
@@ -58,7 +70,7 @@ export function useTickTapeSession(contractInput: ContractBase, historyLoader?: 
                 return;
             }
             if (sourceEvidence?.state === 'confirmed_empty' && inputs.length === 0) {
-                setCoverageState('confirmed_empty'); setStatus(sourceEvidence.coverage); return;
+                setCoverageState('confirmed_empty'); setStatus(`${date} ${sourceEvidence.coverage.replace(/^(?:\d{4}-\d{2}-\d{2}\s+)+/u, '')}`); return;
             }
             const bridgedSnapshot = sourceEvidence?.snapshotTotalVolume !== null
                 && sourceEvidence?.snapshotTotalVolume !== undefined
@@ -72,7 +84,7 @@ export function useTickTapeSession(contractInput: ContractBase, historyLoader?: 
                 || (bridgedRangeTail && continuity.continuous))) {
                 setCoverageState('verified');
                 setStatus(sourceEvidence.state === 'verified'
-                    ? sourceEvidence.coverage
+                    ? `${date} ${sourceEvidence.coverage.replace(/^(?:\d{4}-\d{2}-\d{2}\s+)+/u, '')}`
                     : `已核實至 ${continuity.through?.split('T')[1] ?? '最新成交'}：歷史與即時累計成交量連續`);
                 return;
             }
@@ -114,19 +126,31 @@ export function useTickTapeSession(contractInput: ContractBase, historyLoader?: 
             }
             loading = true;
             const loadGeneration = generation;
-            const loadDate = date;
+            let loadDate = date;
             setStatus(inputs.length ? '部分資料：正在補齊歷史成交…' : '載入歷史成交…');
             setCoverageState(inputs.length ? 'partial' : 'loading');
             try {
+                if (!historyLoader && contract.security_type === 'STK' && generation === 1 && reason === 'initial') {
+                    const calendar = await readKeyPriceCalendar();
+                    if (!active || loadGeneration !== generation) return;
+                    date = tickTapeSessionDate(calendar, taipeiDate(), contract.exchange ?? '');
+                    loadDate = date;
+                }
                 if (!historyLoader && !inputs.length) {
                     const cached = await readTapeCache(key());
                     if (!active || loadGeneration !== generation) return;
                     if (cached) {
-                        const merged = await mergeCurrent(cached.inputs, loadGeneration);
+                        const closed = !force && !inputs.length && verifiedClosedTape(contract, loadDate, taipeiDate(), cached);
+                        const merged = closed ? cached.inputs : await mergeCurrent(cached.inputs, loadGeneration);
                         if (!merged) return;
                         inputs = merged; fetchedAt = cached.metadata.fetchedAt; sourceEvidence = cached.metadata.evidence; await rebuild();
+                        if (!active || loadGeneration !== generation) return;
                         continuity = inspectTapeContinuity(inputs);
                         publishCoverage();
+                        if (closed) {
+                            for (const input of inputs) if (input.sourceSequence) seenLive.add(input.sourceSequence);
+                            return;
+                        }
                     }
                 }
                 const result = historyLoader
@@ -135,7 +159,10 @@ export function useTickTapeSession(contractInput: ContractBase, historyLoader?: 
                 if (!active || loadGeneration !== generation) return;
                 // Injected futures loader retains its existing next-trading-date behavior.
                 if (contract.security_type !== 'STK' && result.inputs.length) date = result.inputs.at(-1)!.date;
-                const merged = await mergeCurrent(result.inputs.map(input => ({ ...input, generation })), loadGeneration);
+                // 已收盤且核實的整段歷史取代舊快取，不能把舊版本的成交再併回。
+                const closedHistory = 'metadata' in result && verifiedClosedTape(contract, loadDate, taipeiDate(), result);
+                const history = result.inputs.map(input => ({ ...input, generation }));
+                const merged = closedHistory ? history : await mergeCurrent(history, loadGeneration);
                 if (!merged) return;
                 inputs = merged;
                 continuity = inspectTapeContinuity(inputs);
@@ -143,7 +170,7 @@ export function useTickTapeSession(contractInput: ContractBase, historyLoader?: 
                 fetchedAt = result.fetchedAt;
                 if (!('fromCache' in result) || result.fromCache !== true) reconnectPending = false;
                 if ('metadata' in result) sourceEvidence = result.metadata.evidence;
-                needsSave = true;
+                needsSave = !closedHistory;
                 await rebuild();
                 if (active && loadGeneration === generation) {
                     if (historyLoader && result.inputs.length === 0) {
@@ -227,6 +254,7 @@ export function useTickTapeSession(contractInput: ContractBase, historyLoader?: 
         let previousStatus = getStreamStatus();
         const offStatus = historyLoader ? () => undefined : subscribeStatusStore(() => {
             const next = getStreamStatus();
+            if (date < taipeiDate()) { previousStatus = next; publishCoverage(); return; }
             if (next !== 'live') {
                 reconnectPending = true;
                 setCoverageState('partial');
@@ -241,11 +269,14 @@ export function useTickTapeSession(contractInput: ContractBase, historyLoader?: 
             if (historyLoader || !needsSave || saving || !inputs.length) return;
             saving = true; needsSave = false;
             const saveKey = key(); const snapshot = inputs.slice(); const savedFetch = fetchedAt;
+            const savedEvidence = sourceEvidence;
+            const savedDate = date;
             try {
                 await navigator.locks.request(`rts.tape.history.${saveKey}`, async () => {
                     const existing = await readTapeCache(saveKey);
+                    if (existing && verifiedClosedTape(contract, savedDate, taipeiDate(), existing)) return;
                     const merged = await mergeTapeInputsAsync(existing?.inputs ?? [], snapshot);
-                    await writeTapeCache(saveKey, merged, Math.max(savedFetch, existing?.metadata.fetchedAt ?? 0), sourceEvidence ?? existing?.metadata.evidence);
+                    await writeTapeCache(saveKey, merged, Math.max(savedFetch, existing?.metadata.fetchedAt ?? 0), existing && existing.metadata.fetchedAt > savedFetch ? existing.metadata.evidence : savedEvidence ?? existing?.metadata.evidence);
                 });
             } catch (error) { fail(error); }
             finally { saving = false; }
@@ -263,7 +294,7 @@ export function useTickTapeSession(contractInput: ContractBase, historyLoader?: 
         moneyFlow: typeof model.current.getMoneyFlow === 'function'
             ? model.current.getMoneyFlow()
             : EMPTY_MONEY_FLOW_SNAPSHOT,
-        status,
+        status, sourceDetail,
         coverageState,
         recomputing,
     };

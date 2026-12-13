@@ -1,7 +1,8 @@
 import { describe, expect, it } from 'vitest';
+import type { Snapshot } from './types/market';
 import type { HistoryTicks } from './types/tick';
 import { mergeTapeInputs } from './tick-tape-session';
-import { extendTapeContinuity, inspectTapeContinuity, verifyTickTapeSource } from './tick-tape-source-verification';
+import { extendTapeContinuity, inspectTapeContinuity, verifiedClosedTape, verifyTickTapeSource } from './tick-tape-source-verification';
 
 const contract = { code: '2330', exchange: 'TSE', security_type: 'STK', region: 'TW', target_code: null } as const;
 const date = '2026-09-16';
@@ -14,6 +15,40 @@ function ticks(rows: Array<[string, number, number, number?]>): HistoryTicks {
 }
 
 describe('成交明細來源完整性', () => {
+    it('盤後兩列須同時核對同日同商品的單筆、全日量與金額，保留盤中同價同量成交', () => {
+        const range = ticks([['09:00:01', 100, 10], ['09:00:01', 100, 10]]);
+        const allDay = ticks([['09:00:01', 100, 10], ['09:00:01', 100, 10], ['14:30:00', 100, 2], ['14:30:00', 100, 2]]);
+        const snapshot = { code: '2330', exchange: 'TSE', datetime: `${date}T14:30:00`, volume: 2, close: 100,
+            amount: 200000, total_amount: 2200000, total_volume: 22 } as Snapshot;
+        const args = { contract, date, allDay, range, snapshotDate: date, snapshotTotalVolume: 22, generation: 1 };
+        const { inputs, evidence } = verifyTickTapeSource({ ...args, snapshot });
+        expect(evidence).toMatchObject({ state: 'verified', allDayVolume: 24, regularCount: 2, regularVolume: 20,
+            postSessionVolume: 2, postSessionReconciliation: { rawVolume: 4, matchedVolume: 2 } });
+        const cache = { inputs, metadata: { evidence, fetchedAt: Date.now() } };
+        expect(verifiedClosedTape(contract, date, '2026-09-17', cache)).toBe(true);
+        expect(verifiedClosedTape(contract, date, date, cache)).toBe(false);
+        expect(verifiedClosedTape(contract, date, '2026-09-17', { ...cache, inputs: [inputs[0]!, inputs[0]!] })).toBe(false);
+        expect(verifiedClosedTape({ ...contract, code: '0050' }, date, '2026-09-17', cache)).toBe(false);
+        expect(verifyTickTapeSource(args).evidence.state).toBe('partial');
+        for (const change of [{ total_amount: 2200001 }, { amount: 1 }, { close: 99 }, { volume: 1 },
+            { code: '0050' }, { exchange: 'OTC' }, { datetime: `${date}T13:30:00` }]) {
+            expect(verifyTickTapeSource({ ...args, snapshot: { ...snapshot, ...change } }).evidence.gaps)
+                .toContain('history_exceeds_snapshot');
+        }
+        expect(verifyTickTapeSource({ ...args, snapshotTotalVolume: 24,
+            snapshot: { ...snapshot, total_volume: 24, total_amount: 2400000 } }).evidence.postSessionVolume).toBe(4);
+        allDay.bid_volume[3] = 9;
+        expect(verifyTickTapeSource({ ...args, snapshot }).evidence.state).toBe('partial');
+    });
+
+    it('不同交易日的 Snapshot 不可比總量，也不可確認空成交', () => {
+        const result = verifyTickTapeSource({contract,date,allDay:ticks([]),range:ticks([]),
+            snapshotDate:'2026-01-01',snapshotTotalVolume:0,generation:1});
+        expect(result.evidence.state).toBe('partial');
+        expect(result.evidence.gaps).toEqual(['snapshot_date_mismatch']);
+        expect(result.evidence.snapshotTotalVolume).toBeNull();
+    });
+
     it('大量連續 live 成交以增量核對；缺口維持部分直到歷史補齊', () => {
         const first = { contract, date, time: '09:00:00.000000', source: 'live' as const, generation: 1,
             close: 100, volume: 1, tickType: 1, sourceSequence: `${date}|regular|1`, sourceCumulativeVolume: 1 };

@@ -7,6 +7,15 @@ import type { ContractBase } from './types/contract';
 import type { SseTick } from './types/market';
 const mock = vi.hoisted(() => ({ load: vi.fn(), last: vi.fn(), read: vi.fn(async (..._args: unknown[]) => null), write: vi.fn(async (..._args: unknown[]) => undefined), status: 'live', statusListeners: new Set<() => void>(), ticks: new Set<(tick: SseTick) => void>() }));
 vi.mock('./shioaji', () => ({ fetchLastTicks: mock.last }));
+vi.mock('./key-price-previous-close', () => ({ readKeyPriceCalendar: async () => {
+    const now = new Date();
+    const today = new Intl.DateTimeFormat('en-CA', {timeZone:'Asia/Taipei'}).format(now);
+    return {schemaVersion:'shared-local-market-calendar/1',version:'fixture',
+        annual:{verified:true,calendarVersion:'fixture',fetchedAtEpochMs:+now-1000,validUntilEpochMs:+now+86400000,
+            days:[{tradeDate:today,TSE:'scheduled_trading',OTC:'scheduled_trading'}]},
+        closures:{available:true,revision:0,hash:null,entries:[],liveHolds:[]}};
+} }));
+
 vi.mock('./tick-tape-repository', () => ({
     TAPE_SOURCE_LIMITATION: '部分資料：來源待核實', readTapeCache: (...args: unknown[]) => mock.read(...args), writeTapeCache: (...args: unknown[]) => mock.write(...args),
     fetchSessionHistory: (...args: unknown[]) => mock.load(...args),

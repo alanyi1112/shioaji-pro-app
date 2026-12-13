@@ -234,7 +234,7 @@ export function TickTape({ contract, historyLoader, tickSubscriber = onAnyTick }
     tickSubscriber?: (listener: (tick: SseTick) => void) => () => void;
 }) {
     const fop = contract.security_type === 'FUT' || contract.security_type === 'OPT';
-    const { result, distribution, moneyFlow, status, coverageState, recomputing } = useTickTapeSession(contract, historyLoader ?? (fop ? loadFuturesHistory : undefined), tickSubscriber);
+    const { result, distribution, moneyFlow, status, sourceDetail, coverageState, recomputing } = useTickTapeSession(contract, historyLoader ?? (fop ? loadFuturesHistory : undefined), tickSubscriber);
     const supported = contract.security_type === 'STK' && ['TSE', 'OTC'].includes(contract.exchange ?? '');
     const [view, setView] = useState<'tape' | 'distribution' | 'moneyFlow'>('tape');
     const [tab, setTab] = useState<'all' | 'large'>('all');
@@ -299,6 +299,7 @@ export function TickTape({ contract, historyLoader, tickSubscriber = onAnyTick }
         <div role='status' className={styles.ruleBox}>
             <span>{fop ? '期貨／選擇權近期成交（最多 120 筆歷史）。' : ''}{status}</span>
             {loadedRange && <span>{loadedRange}</span>}
+            {sourceDetail && <span>{sourceDetail}</span>}
             {recomputing && <span>重新計算中，暫時顯示上一版結果…</span>}
         </div>
         <div className={styles.ruleBox}>{supported ? <>

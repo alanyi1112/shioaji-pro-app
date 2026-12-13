@@ -159,13 +159,23 @@ export class SessionTapeClassifier {
         }
     }
 }
+// setTimeout 在背景分頁會被節流；整日成交重播不應每千筆多等一秒。
+// MessageChannel 仍讓出事件迴圈供畫面處理，且每次結束即關閉 ports。
+function yieldTapeWork(): Promise<void> {
+    if (typeof MessageChannel === 'undefined') return new Promise(resolve => setTimeout(resolve, 0));
+    return new Promise(resolve => {
+        const channel = new MessageChannel();
+        channel.port1.onmessage = () => { channel.port1.close(); channel.port2.close(); resolve(); };
+        channel.port2.postMessage(null);
+    });
+}
 export async function replaySessionTape(inputs: TickTapeEventInput[], settings: LargeTradeSettings, signal: AbortSignal) {
     if (inputs.length > TAPE_INPUT_LIMIT) throw new Error('成交超過 500,000 筆處理預算');
     const classifier = new SessionTapeClassifier(settings);
     for (let index = 0; index < inputs.length; index++) {
         if (signal.aborted) throw new DOMException('重算已取消', 'AbortError');
         classifier.append(inputs[index]!);
-        if (index % 1000 === 999) await new Promise<void>(resolve => setTimeout(resolve, 0));
+        if (index % 1000 === 999) await yieldTapeWork();
     }
     if (signal.aborted) throw new DOMException('重算已取消', 'AbortError');
     return classifier;
@@ -185,7 +195,7 @@ export async function mergeTapeInputsAsync(history: TickTapeEventInput[], live: 
             else available.set(key, (available.get(key) ?? 0) + 1);
             merged.push(input);
         }
-        if (index % 1000 === 999) await new Promise<void>(resolve => setTimeout(resolve, 0));
+        if (index % 1000 === 999) await yieldTapeWork();
     }
     for (let index = 0; index < live.length; index++) {
         const input = live[index]!;
@@ -200,7 +210,7 @@ export async function mergeTapeInputsAsync(history: TickTapeEventInput[], live: 
             }
         }
         if (merged.length > TAPE_INPUT_LIMIT) throw new Error('成交超過 500,000 筆處理預算，既有資料保留');
-        if (index % 1000 === 999) await new Promise<void>(resolve => setTimeout(resolve, 0));
+        if (index % 1000 === 999) await yieldTapeWork();
     }
     return merged.sort((a, b) => a.date.localeCompare(b.date) || a.time.localeCompare(b.time));
 }

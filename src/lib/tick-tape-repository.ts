@@ -4,7 +4,7 @@ import type { Snapshot } from './types/market';
 import type { HistoryTicks } from './types/tick';
 import type { TickTapeEventInput } from './tick-tape-large-trade';
 import { TAPE_INPUT_LIMIT, tapeKey } from './tick-tape-session';
-import { verifyTickTapeSource, type TapeSourceEvidence } from './tick-tape-source-verification';
+import { verifiedClosedTape, verifyTickTapeSource, type TapeSourceEvidence } from './tick-tape-source-verification';
 
 export const TAPE_SOURCE_LIMITATION = '部分資料：來源完整性尚未核實';
 export interface TapeCache {
@@ -218,7 +218,9 @@ export function fetchSessionHistory(contract: ContractBase, date: string, force 
     const startedAt = Date.now();
     const run = async () => {
         const cached = await readTapeCache(key);
-        if (cached && ((!force && Date.now() - cached.metadata.fetchedAt < 60_000) || cached.metadata.fetchedAt >= startedAt)) {
+        const today = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Taipei' }).format(new Date());
+        const verifiedClosedCache = cached && verifiedClosedTape(contract, date, today, cached);
+        if (cached && ((!force && (verifiedClosedCache || Date.now() - cached.metadata.fetchedAt < 60_000)) || cached.metadata.fetchedAt >= startedAt)) {
             return { inputs: cached.inputs, fetchedAt: cached.metadata.fetchedAt, metadata: cached.metadata, fromCache: true };
         }
         const cooldown = await readFailureCooldown(key);
@@ -233,8 +235,9 @@ export function fetchSessionHistory(contract: ContractBase, date: string, force 
                     contracts: [contractPayload(contract)],
                 }, 512 * 1024, 10_000);
                 const snapshot = snapshots.find(item => item.code === contract.code);
+                const snapshotDate = snapshot?.datetime?.slice(0, 10) ?? null;
                 return verifyTickTapeSource({ contract, date, allDay, range,
-                    snapshotTotalVolume: Number.isFinite(snapshot?.total_volume) ? snapshot!.total_volume : null, generation: 1 });
+                    snapshot, snapshotDate, snapshotTotalVolume: Number.isFinite(snapshot?.total_volume) ? snapshot!.total_volume : null, generation: 1 });
             };
             let verified = await checkSnapshot();
             const snapshotChecks = [verified.evidence.snapshotTotalVolume];
